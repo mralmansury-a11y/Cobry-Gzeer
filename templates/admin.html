@@ -715,7 +715,7 @@ async function loadUsers(){
     <td style="color:var(--text-dim);">${u.phone}</td>
     <td><span class="badge ${roleBadge[u.role]||'badge-blue'}">${roleLabel[u.role]||u.role}</span></td>
     <td style="color:var(--text-dim);font-size:11px;">${u.created_at?.split(' ')[0]||'-'}</td>
-    <td><button class="btn btn-danger btn-sm" onclick="deleteUser(${u.id})"><i class="fas fa-trash"></i></button></td>
+    <td><button class="btn btn-danger btn-sm" onclick="deleteUser(${u.id}, '${(u.name||'').replace(/'/g,"\\'")}')"><i class="fas fa-trash"></i></button></td>
   </tr>`).join('');
 }
 
@@ -735,11 +735,16 @@ async function addUser(){
   if(res.success){ closeModal('addUserModal'); loadUsers(); loadStats(); }
 }
 
-async function deleteUser(id){
-  if(!confirm('هل تريد حذف هذا المستخدم؟')) return;
-  const res = await fetch(`/api/admin/users/delete/${id}`,{method:'DELETE'}).then(r=>r.json());
-  toast(res.message, res.success?'success':'error');
-  if(res.success){ loadUsers(); loadStats(); }
+async function deleteUser(id, name){
+  const ok = confirm(`⚠️ حذف نهائي\n\nهل أنت متأكد من حذف المستخدم "${name}" نهائياً؟\n\nسيتم حذف جميع بياناته المرتبطة (حجوزاته، وملاعبه إن كان مالكاً، وطلباته، وإشعاراته) بشكل لا رجعة فيه.`);
+  if(!ok) return;
+  try{
+    const res = await fetch(`/api/admin/users/delete/${id}`,{method:'DELETE'}).then(r=>r.json());
+    toast(res.message, res.success?'success':'error');
+    if(res.success){ loadUsers(); loadStats(); }
+  }catch(e){
+    toast('خطأ في الاتصال بالخادم','error');
+  }
 }
 
 async function loadStadiums(){
@@ -758,15 +763,20 @@ async function loadStadiums(){
     <td>${sportLabels[s.sport_type]||s.sport_type}</td>
     <td><span class="badge ${s.status==='available'?'badge-green':'badge-red'}">${s.status==='available'?'متاح':'غير متاح'}</span></td>
     <td style="font-weight:700;color:var(--primary);">${s.price_per_hour} ر.س</td>
-    <td><button class="btn btn-danger btn-sm" onclick="deleteStadium(${s.id})"><i class="fas fa-trash"></i></button></td>
+    <td><button class="btn btn-danger btn-sm" onclick="deleteStadium(${s.id}, '${(s.name||'').replace(/'/g,"\\'")}')"><i class="fas fa-trash"></i></button></td>
   </tr>`).join('');
 }
 
-async function deleteStadium(id){
-  if(!confirm('هل تريد حذف هذا الملعب؟')) return;
-  const res = await fetch(`/api/admin/stadiums/delete/${id}`,{method:'DELETE'}).then(r=>r.json());
-  toast(res.message, res.success?'success':'error');
-  if(res.success){ loadStadiums(); loadStats(); }
+async function deleteStadium(id, name){
+  const ok = confirm(`⚠️ حذف نهائي\n\nهل أنت متأكد من حذف الملعب "${name}" نهائياً؟\n\nسيتم حذف جميع الحجوزات والاشتراكات المرتبطة به بشكل لا رجعة فيه.`);
+  if(!ok) return;
+  try{
+    const res = await fetch(`/api/admin/stadiums/delete/${id}`,{method:'DELETE'}).then(r=>r.json());
+    toast(res.message, res.success?'success':'error');
+    if(res.success){ loadStadiums(); loadStats(); }
+  }catch(e){
+    toast('خطأ في الاتصال بالخادم','error');
+  }
 }
 
 async function adminAddStadium(){
