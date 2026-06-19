@@ -105,11 +105,11 @@ def init_db():
     pw_owner  = hashlib.sha256("owner123".encode()).hexdigest()
     pw_player = hashlib.sha256("player123".encode()).hexdigest()
     c.execute("INSERT OR IGNORE INTO users (name,phone,password,role) VALUES (?,?,?,?)",
-              ("مدير المنصة",  "0000000000", pw_admin,  "admin"))
+              ("مدير المنصة",  "035", pw_admin,  "admin"))
     c.execute("INSERT OR IGNORE INTO users (name,phone,password,role) VALUES (?,?,?,?)",
-              ("أحمد المالك",  "0511111111", pw_owner,  "owner"))
+              ("أحمد المالك",  "034", pw_owner,  "owner"))
     c.execute("INSERT OR IGNORE INTO users (name,phone,password,role) VALUES (?,?,?,?)",
-              ("محمد اللاعب",  "0522222222", pw_player, "player"))
+              ("محمد اللاعب",  "033", pw_player, "player"))
 
     # Seed stadiums
     owner = c.execute("SELECT id FROM users WHERE phone='0511111111'").fetchone()
@@ -117,9 +117,7 @@ def init_db():
         oid = owner[0]
         for s in [
             ("ملعب النصر",   "الرياض", "العليا",    "24.7136,46.6753", "available",   oid, "football",   150.0),
-            ("ملعب الاتحاد", "جدة",    "الروضة",    "21.4858,39.1925", "available",   oid, "football",   120.0),
-            ("ملعب الهلال",  "الرياض", "النزهة",    "24.6877,46.7219", "unavailable", oid, "football",   200.0),
-            ("ملعب الأهلي",  "الدمام", "الفيصلية",  "26.4207,50.0888", "available",   oid, "basketball", 100.0),
+            
         ]:
             c.execute("""INSERT OR IGNORE INTO stadiums
                 (name,city,region,location,status,owner_id,sport_type,price_per_hour,approved)
@@ -1060,13 +1058,68 @@ def admin_add_user():
 
 @app.route("/api/admin/users/delete/<int:uid>", methods=["DELETE"])
 def admin_delete_user(uid):
-    if not _admin_required():
+    """
+    حذف نهائي وكامل لمستخدم من قاعدة البيانات، مع حذف كل البيانات
+    المرتبطة به تلقائياً (حذف متتابع / Cascade) لمنع تبقّي سجلات يتيمة:
+      - إن كان المستخدم "مالك ملعب": تُحذف ملاعبه، وكل حجوزات تلك الملاعب،
+        وكل طلبات الإضافة (add_requests) التي قدّمها.
+      - إن كان المستخدم "لاعب": تُحذف كل حجوزاته في أي ملعب.
+      - تُحذف كل إشعاراته (notifications) بكل الحالات.
+    العملية كاملة داخل معاملة واحدة (transaction)، فإذا فشل أي جزء يتم
+    التراجع عن كل شيء بدلاً من حذف جزئي.
+    """
+    admin_uid = _admin_required()
+    if not admin_uid:
         return jsonify({"error": "unauthorized"}), 403
+
+    # حماية: لا يمكن للأدمن حذف حسابه الخاص من نفس الواجهة
+    if uid == admin_uid:
+        return jsonify({"success": False, "message": "لا يمكنك حذف حسابك الخاص"})
+
     conn = get_db()
-    conn.execute("DELETE FROM users WHERE id=?", (uid,))
-    conn.commit()
+    target = conn.execute("SELECT id, role, name FROM users WHERE id=?", (uid,)).fetchone()
+    if not target:
+        conn.close()
+        return jsonify({"success": False, "message": "المستخدم غير موجود"})
+
+    # حماية: لا يمكن حذف آخر حساب أدمن في النظام
+    if target["role"] == "admin":
+        admins_count = conn.execute("SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0]
+        if admins_count <= 1:
+            conn.close()
+            return jsonify({"success": False, "message": "لا يمكن حذف آخر حساب مدير في النظام"})
+
+    try:
+        conn.execute("BEGIN")
+
+        # 1) حذف كل حجوزات هذا المستخدم كلاعب
+        conn.execute("DELETE FROM bookings WHERE user_id=?", (uid,))
+
+        # 2) إن كان مالك ملاعب: حذف ملاعبه وكل ما يتعلق بها
+        owned_stadiums = conn.execute(
+            "SELECT id FROM stadiums WHERE owner_id=?", (uid,)
+        ).fetchall()
+        for st in owned_stadiums:
+            conn.execute("DELETE FROM bookings WHERE stadium_id=?", (st["id"],))
+        conn.execute("DELETE FROM stadiums WHERE owner_id=?", (uid,))
+
+        # 3) حذف طلبات إضافة الملاعب التي قدّمها هذا المستخدم (كمالك)
+        conn.execute("DELETE FROM add_requests WHERE owner_id=?", (uid,))
+
+        # 4) حذف كل إشعاراته
+        conn.execute("DELETE FROM notifications WHERE user_id=?", (uid,))
+
+        # 5) حذف المستخدم نفسه نهائياً
+        conn.execute("DELETE FROM users WHERE id=?", (uid,))
+
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        conn.close()
+        return jsonify({"success": False, "message": f"فشل حذف المستخدم: {e}"})
+
     conn.close()
-    return jsonify({"success": True, "message": "تم حذف المستخدم ✅"})
+    return jsonify({"success": True, "message": f"تم حذف المستخدم '{target['name']}' نهائياً مع كل بياناته المرتبطة ✅"})
 
 
 @app.route("/api/admin/stadiums")
@@ -1108,13 +1161,35 @@ def admin_add_stadium():
 
 @app.route("/api/admin/stadiums/delete/<int:sid>", methods=["DELETE"])
 def admin_delete_stadium(sid):
+    """
+    حذف نهائي وكامل لملعب من قاعدة البيانات، مع حذف كل الحجوزات
+    والاشتراكات المرتبطة به (سواء نشطة أو ملغاة) تلقائياً لمنع
+    تبقّي سجلات يتيمة تشير إلى ملعب غير موجود.
+    العملية كاملة داخل معاملة واحدة (transaction).
+    """
     if not _admin_required():
         return jsonify({"error": "unauthorized"}), 403
+
     conn = get_db()
-    conn.execute("DELETE FROM stadiums WHERE id=?", (sid,))
-    conn.commit()
+    stadium = conn.execute("SELECT id, name FROM stadiums WHERE id=?", (sid,)).fetchone()
+    if not stadium:
+        conn.close()
+        return jsonify({"success": False, "message": "الملعب غير موجود"})
+
+    try:
+        conn.execute("BEGIN")
+        # حذف كل الحجوزات/الاشتراكات المرتبطة بهذا الملعب
+        conn.execute("DELETE FROM bookings WHERE stadium_id=?", (sid,))
+        # حذف الملعب نفسه نهائياً
+        conn.execute("DELETE FROM stadiums WHERE id=?", (sid,))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        conn.close()
+        return jsonify({"success": False, "message": f"فشل حذف الملعب: {e}"})
+
     conn.close()
-    return jsonify({"success": True, "message": "تم حذف الملعب ✅"})
+    return jsonify({"success": True, "message": f"تم حذف الملعب '{stadium['name']}' نهائياً مع كل حجوزاته ✅"})
 
 
 @app.route("/api/admin/requests")
@@ -1182,7 +1257,7 @@ if __name__ == "__main__":
     init_db()
     print("✅  Stadium Booking Platform — http://localhost:5050")
     print("📋  Accounts:")
-    print("    Admin  → 0000000000 / admin123")
-    print("    Owner  → 0511111111 / owner123")
-    print("    Player → 0522222222 / player123")
+    print("    Admin  → 035 / admin123")
+    print("    Owner  → 034 / owner123")
+    print("    Player → 033 / player123")
     app.run(debug=True, port=5050)
